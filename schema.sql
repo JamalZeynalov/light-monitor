@@ -40,3 +40,20 @@ CREATE TABLE IF NOT EXISTS power_periods (
   kind TEXT NOT NULL CHECK (kind IN ('up','down')),
   started_at INTEGER NOT NULL
 );
+
+-- Два джерела. Основна плата (DEVICE_SECRET) і далі зберігається в monitor.
+-- Тут — додаткові плати, наприклад підвал. boot_at = час сервера мінус uptime.
+CREATE TABLE IF NOT EXISTS devices (
+  id TEXT PRIMARY KEY,
+  last_seen INTEGER NOT NULL,
+  boot_at INTEGER NOT NULL
+);
+
+-- Ручний прапорець генератора та останній доказ міського живлення від підвалу.
+CREATE TABLE IF NOT EXISTS site (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  generator INTEGER NOT NULL DEFAULT 0 CHECK (generator IN (0,1)),
+  generator_at INTEGER,
+  proof_at INTEGER
+);
+INSERT OR IGNORE INTO site (id) VALUES (1);

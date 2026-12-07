@@ -30,6 +30,7 @@ Worker → **Settings → Runtime variables and secrets → Add variable** (в �
 | `TELEGRAM_SIMPLE_CHAT_IDS` | Text / Variable (необов’язково) | ID чатів для коротких повідомлень, наприклад `["-1009876543210"]`; типово `[]` |
 | `TELEGRAM_CHAT_IDS` | Text / Variable | `["-1001234567890"]` або список ваших ID |
 | `DEVICE_SECRET` | Secret | Ключ, який створила утиліта |
+| `BASEMENT_SECRET` | Secret (необов’язково) | Окремий ключ підвальної плати, щонайменше 32 символи. Додавайте лише після прошивання другої плати |
 
 Для Secret увімкніть прапорець **Secret**. Значення chat ID вставляйте як JSON-список із квадратними дужками, без зовнішніх одинарних лапок з `.env`.
 

@@ -339,3 +339,185 @@ test('/random previews both categories only for owner without changing monitor o
   assert.equal(env.DB.db.prepare('SELECT COUNT(*) AS n FROM events').get().n, eventsBefore);
   assert.equal(messages.length, 0);
 });
+
+// ---------- Два джерела: основна плата + підвал ----------
+const basementKey = 'b'.repeat(48);
+function twoSources() { const env = environment(); env.BASEMENT_SECRET = basementKey; return env; }
+async function beat(env, uptime, { auth = basementKey, device = 'basement', path = '/heartbeat', body } = {}) {
+  const headers = { Authorization: 'Bearer ' + auth, 'Content-Type': 'application/json' };
+  if (device != null) headers['X-Device-Id'] = device;
+  const jobs = [];
+  const response = await worker.fetch(new Request('https://example.test' + path, {
+    method: 'POST', headers, body: body ?? JSON.stringify({ uptime }),
+  }), env, { waitUntil: p => jobs.push(p) });
+  await Promise.all(jobs);
+  return response;
+}
+async function ownerCommand(env, text, chat = { id: 123, type: 'private' }, from = 123) {
+  const { createHmac } = await import('node:crypto');
+  const mac = createHmac('sha256', env.TELEGRAM_BOT_TOKEN)
+    .update('light-monitor/status/v2:123:my_bot').digest('hex');
+  const response = await worker.fetch(new Request('https://example.test/telegram', {
+    method: 'POST', headers: { 'X-Telegram-Bot-Api-Secret-Token': 'v2_123_my_bot_' + mac },
+    body: JSON.stringify({ message: { text, message_id: 1, date: now, chat, from: { id: from } } }),
+  }), env, { waitUntil() {} });
+  const body = await response.text();
+  return body ? JSON.parse(body).text : '';
+}
+const count = (env, sql) => env.DB.db.prepare(sql).get().n;
+const site = env => env.DB.db.prepare('SELECT * FROM site').get();
+
+test('existing database is migrated in place without losing history', async () => {
+  const env = twoSources();
+  const full = readFileSync('schema.sql', 'utf8');
+  env.DB.db = new DatabaseSync(':memory:');
+  env.DB.db.exec(full.slice(0, full.indexOf('-- Два джерела')));
+  await request(env, '/heartbeat'); now += 120; await cron(env);
+  const events = count(env, 'SELECT COUNT(*) AS n FROM events');
+  const delivered = count(env, 'SELECT COUNT(*) AS n FROM deliveries WHERE delivered_at IS NOT NULL');
+  await beat(env, 100);
+  assert.equal(count(env, 'SELECT COUNT(*) AS n FROM events'), events);
+  assert.equal(count(env, 'SELECT COUNT(*) AS n FROM deliveries WHERE delivered_at IS NOT NULL'), delivered);
+  assert.equal(state(env).status, 'down');
+  const reference = new DatabaseSync(':memory:'); reference.exec(full);
+  const tables = db => db.prepare("SELECT name, sql FROM sqlite_master WHERE name IN ('devices','site') ORDER BY name").all()
+    .map(row => ({ ...row }));
+  assert.deepEqual(tables(env.DB.db), tables(reference));
+  assert.equal(site(env).generator, 0);
+});
+
+test('basement authenticates with its own ID and secret and never creates events', async () => {
+  const env = twoSources();
+  assert.equal((await beat(env, 5, { device: null })).status, 401);
+  assert.equal((await beat(env, 5, { device: 'main' })).status, 401);
+  assert.equal((await beat(env, 5, { auth: key })).status, 401); // main secret, basement ID
+  assert.equal((await beat(env, 5, { path: '/test' })).status, 401);
+  assert.equal((await beat(env, 5, { body: '{}' })).status, 400);
+  assert.equal((await beat(env, -1)).status, 400);
+  assert.equal((await beat(env, 5)).status, 200);
+  delete env.BASEMENT_SECRET;
+  assert.equal((await beat(env, 5)).status, 401);
+  env.BASEMENT_SECRET = basementKey;
+  assert.equal((await request(env, '/status', basementKey)).status, 401);
+  assert.equal(state(env).status, 'unknown');
+  assert.equal(count(env, 'SELECT COUNT(*) AS n FROM events'), 0);
+  const row = env.DB.db.prepare('SELECT * FROM devices').get();
+  assert.equal(row.id, 'basement'); assert.equal(row.boot_at, now - 5);
+  await cron(env); assert.equal(messages.length, 0);
+});
+
+test('real outage: both boards fall silent, alert arrives on the usual schedule', async () => {
+  const env = twoSources();
+  await request(env, '/heartbeat'); await beat(env, 5000);
+  now += 119; await cron(env); assert.equal(messages.length, 0);
+  now += 1; await cron(env);
+  assert.equal(messages.length, 2); assert.equal(state(env).status, 'down');
+});
+
+test('main Wi-Fi failure while basement stays powered sends nothing in either direction', async () => {
+  const env = twoSources();
+  await request(env, '/heartbeat'); await beat(env, 5000);
+  const lastMain = now;
+  for (let i = 0; i < 30; i++) { now += 60; await beat(env, 5000 + (now - lastMain)); await cron(env); }
+  assert.equal(messages.length, 0); assert.equal(state(env).status, 'up');
+  assert.equal(site(env).proof_at, now);
+  const status = await ownerCommand(env, '/status');
+  assert.match(status, /Світло є/);
+  assert.match(status, /Основна плата: немає сигналу, сигнал 30 хв тому/);
+  assert.match(status, /Підвал: живлення є, сигнал 0 с тому/);
+  assert.match(status, /Розбіжність.*збій Wi-Fi основної плати/s);
+  await request(env, '/heartbeat'); await cron(env);
+  assert.equal(messages.length, 0); assert.equal(site(env).proof_at, null);
+});
+
+test('stale basement signal delays the decision by at most one Cron run', async () => {
+  const env = twoSources();
+  await request(env, '/heartbeat'); now += 10; await beat(env, 3000);
+  now += 110; await cron(env); // Підвал ще на зв'язку, але сигнал старший за пропуск.
+  assert.equal(messages.length, 0);
+  assert.match(await ownerCommand(env, '/status'), /Уточнюємо/);
+  now += 10; await beat(env, 3130); now += 50; await cron(env);
+  assert.equal(messages.length, 0); assert.equal(state(env).status, 'up');
+
+  const stuck = twoSources();
+  await request(stuck, '/heartbeat'); now += 10; await beat(stuck, 3000);
+  now += 110; await cron(stuck); assert.equal(messages.length, 0);
+  now += 60; await cron(stuck); // Підвал теж замовк: тривога на 1 хв пізніше звичайної.
+  assert.equal(messages.length, 2);
+});
+
+test('outage during main failure is announced once the basement loses power', async () => {
+  const env = twoSources();
+  await request(env, '/heartbeat'); await beat(env, 5000);
+  const start = now;
+  for (let i = 0; i < 10; i++) { now += 60; await beat(env, 5000 + (now - start)); await cron(env); }
+  const lastBasement = now;
+  now += 60; await cron(env); assert.equal(messages.length, 0);
+  now += 60; await cron(env);
+  assert.equal(messages.length, 2);
+  const period = env.DB.db.prepare("SELECT started_at FROM power_periods WHERE kind='down'").get();
+  assert.equal(period.started_at, lastBasement + 60);
+  assert.ok(messages.every(m => m.text.endsWith('Світло було 11 хв.')));
+});
+
+test('basement reboot after main went silent means power was lost: generator scenario', async () => {
+  const env = twoSources();
+  await request(env, '/heartbeat'); await beat(env, 5000);
+  now += 100; await beat(env, 8); // Генератор: підвал щойно запустився.
+  now += 20; await cron(env);
+  assert.equal(messages.length, 2); assert.equal(state(env).status, 'down');
+  const before = await ownerCommand(env, '/status');
+  assert.match(before, /без світла/);
+  assert.match(before, /Можливо, працює генератор/);
+
+  assert.match(await ownerCommand(env, '/generator_on'), /увімкнений/);
+  const at = site(env).generator_at;
+  now += 600; await ownerCommand(env, '/generator_on');
+  assert.equal(site(env).generator_at, at);
+  await beat(env, 608);
+  const during = await ownerCommand(env, '/status');
+  assert.match(during, /Генератор: увімкнено вручну/);
+  assert.match(during, /Підвал живиться від генератора/);
+  assert.doesNotMatch(during, /Розбіжність/);
+
+  now += 3600; await beat(env, 15); // Перемикання на місто: підвал перезапустився першим.
+  await cron(env); assert.equal(messages.length, 2);
+  now += 120; await request(env, '/heartbeat');
+  assert.equal(messages.length, 4); // Одне «світло є» на кожен чат.
+  assert.match(await ownerCommand(env, '/generator_off'), /вимкнений/);
+  assert.equal(site(env).generator, 0);
+  assert.equal(messages.length, 4);
+});
+
+test('generator flag makes the basement ignored, so main silence alerts as before', async () => {
+  const env = twoSources();
+  await request(env, '/heartbeat'); await beat(env, 5000);
+  await ownerCommand(env, '/generator_on');
+  const start = now;
+  now += 60; await beat(env, 5060); now += 60; await beat(env, 5120);
+  await cron(env);
+  assert.equal(messages.length, 2); assert.equal(now - start, 120);
+});
+
+test('generator commands are owner-only, private-only and send nothing', async () => {
+  const env = twoSources();
+  assert.equal(await ownerCommand(env, '/generator_on', { id: -92, type: 'supergroup' }), '');
+  assert.equal(await ownerCommand(env, '/generator_on', { id: 456, type: 'private' }, 456), '');
+  assert.equal(site(env).generator, 0);
+  assert.match(await ownerCommand(env, '/generator_on@my_bot'), /увімкнений/);
+  assert.equal(site(env).generator, 1);
+  assert.equal(count(env, 'SELECT COUNT(*) AS n FROM events'), 0);
+  assert.equal(messages.length, 0);
+});
+
+test('basement fault while city power is on is shown only in /status', async () => {
+  const env = twoSources();
+  await request(env, '/heartbeat'); await beat(env, 100);
+  for (let i = 0; i < 5; i++) { now += 60; await request(env, '/heartbeat'); await cron(env); }
+  assert.equal(messages.length, 0);
+  const status = await ownerCommand(env, '/status');
+  assert.match(status, /^💡 Світло є/m);
+  assert.match(status, /Підвал не на зв’язку/);
+  const json = await (await request(env, '/status')).json();
+  assert.equal(json.basement_last_seen, now - 300); assert.equal(json.generator, false);
+});

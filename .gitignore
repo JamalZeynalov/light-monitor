@@ -16,3 +16,6 @@ build/
 
 .wrangler/
 wrangler.jsonc
+
+# Згенерована копія для підвальної плати з власним config.h.
+esp32_firmware/LightMonitorBasement/

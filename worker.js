@@ -1,17 +1,51 @@
-// Cloudflare Worker для ОДНІЄЇ ESP32. Без бібліотек і npm install.
-// Вставте файл у Workers & Pages -> light-monitor -> Edit code -> Deploy.
-// D1 binding: DB. Secrets: DEVICE_SECRET, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_IDS.
+// Cloudflare Worker для основної ESP32 і необов'язкової підвальної. Без npm install.
+// Розгортання: npx wrangler deploy (див. docs/gifs.md).
+// D1 binding: DB. Secrets: DEVICE_SECRET, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_IDS,
+// необов'язково BASEMENT_SECRET для другої плати.
 // TELEGRAM_CHAT_IDS — JSON-масив, наприклад [123456789,987654321].
 // Cron: * * * * * (щохвилини).
-// ESP32: POST /heartbeat, заголовок Authorization: Bearer <DEVICE_SECRET>.
-// Тіло запиту не потрібне. Час визначає сервер, а не годинник ESP32.
+// Основна ESP32: POST /heartbeat, Authorization: Bearer <DEVICE_SECRET>, тіло не потрібне.
+// Підвал: POST /heartbeat, Authorization: Bearer <BASEMENT_SECRET>,
+// X-Device-Id: basement, тіло {"uptime": секунди від запуску}.
+// Час визначає сервер, а не годинник ESP32.
 // До першого heartbeat моніторинг не активний. Перша активація тиха.
-// Відключення інтернету і живлення тут НЕ розрізняються.
+// Групові сповіщення — лише про міське світло за основною платою. Підвал тільки
+// скасовує хибне «світло зникло», коли доводить безперервне живлення.
 
 const OFFLINE_AFTER_SECONDS = 120; // Тривога після 2 хвилин без сигналу.
 const HEARTBEAT_SECONDS = 60; // Очікуваний інтервал сигналів ESP32.
 const SEND_TIMEOUT_MS = 8000;
 const MAX_DELIVERIES_PER_RUN = 8; // Решта отримувачів — у наступному циклі.
+const BASEMENT_ID = "basement";
+// Сигнал підвалу, надісланий щонайменше через 75 с після останнього сигналу
+// основної плати, покриває її пропущений сигнал разом із мережевими затримками.
+const PROOF_AFTER_SECONDS = 75;
+// Довше свіжого сигналу підвалу не чекаємо: діємо як з однією платою.
+const PROOF_WAIT_SECONDS = 240;
+
+// Ті самі таблиці, що й у кінці schema.sql. Worker додає їх до наявної бази
+// сам, без скидання даних, тож розгортання не залежить від ручної міграції.
+const MIGRATION = [
+  `CREATE TABLE IF NOT EXISTS devices (
+  id TEXT PRIMARY KEY,
+  last_seen INTEGER NOT NULL,
+  boot_at INTEGER NOT NULL
+)`,
+  `CREATE TABLE IF NOT EXISTS site (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  generator INTEGER NOT NULL DEFAULT 0 CHECK (generator IN (0,1)),
+  generator_at INTEGER,
+  proof_at INTEGER
+)`,
+  "INSERT OR IGNORE INTO site (id) VALUES (1)",
+];
+const migratedDatabases = new WeakSet();
+
+async function ensureSchema(env) {
+  if (migratedDatabases.has(env.DB)) return;
+  await env.DB.batch(MIGRATION.map(sql => env.DB.prepare(sql)));
+  migratedDatabases.add(env.DB);
+}
 
 function json(body, status = 200) {
   return Response.json(body, { status, headers: { "Cache-Control": "no-store" } });
@@ -37,23 +71,39 @@ function validate(env) {
   if (!env.DEVICE_SECRET || env.DEVICE_SECRET.length < 32) {
     throw new Error("DEVICE_SECRET має містити щонайменше 32 символи");
   }
+  if (env.BASEMENT_SECRET != null &&
+      (env.BASEMENT_SECRET.length < 32 || env.BASEMENT_SECRET === env.DEVICE_SECRET)) {
+    throw new Error("BASEMENT_SECRET має містити щонайменше 32 символи й відрізнятися від DEVICE_SECRET");
+  }
   if (!env.TELEGRAM_BOT_TOKEN) throw new Error("Не задано TELEGRAM_BOT_TOKEN");
   recipients(env);
 }
 
 // Хеші порівнюємо без дострокового виходу; ключ не передаємо в URL.
-async function authorized(request, env) {
-  if (!env.DEVICE_SECRET || env.DEVICE_SECRET.length < 32) return false;
-  const supplied = request.headers.get("Authorization") || "";
-  if (supplied.length > 256) return false;
+async function sameSecret(supplied, expected) {
   const enc = new TextEncoder();
-  const hashes = await Promise.all([supplied, `Bearer ${env.DEVICE_SECRET}`]
+  const hashes = await Promise.all([supplied, expected]
     .map(value => crypto.subtle.digest("SHA-256", enc.encode(value))));
   const a = new Uint8Array(hashes[0]);
   const b = new Uint8Array(hashes[1]);
   let difference = 0;
   for (let i = 0; i < a.length; i++) difference |= a[i] ^ b[i];
   return difference === 0;
+}
+
+// Повертає ID плати або null. Кожна плата має власний секрет, тож підвал
+// не може видати себе за основну плату й навпаки. Стара прошивка основної
+// плати не надсилає X-Device-Id і працює без змін.
+async function authenticate(request, env) {
+  const supplied = request.headers.get("Authorization") || "";
+  if (supplied.length > 256) return null;
+  let device = null;
+  for (const [id, secret] of [["main", env.DEVICE_SECRET], [BASEMENT_ID, env.BASEMENT_SECRET]]) {
+    if (secret && secret.length >= 32 && await sameSecret(supplied, `Bearer ${secret}`)) device = id;
+  }
+  const claimed = request.headers.get("X-Device-Id");
+  if (!device || (claimed ?? "main") !== device) return null;
+  return device;
 }
 
 // Транзакція не дозволяє двом одночасним heartbeat створити дві події up.
@@ -67,20 +117,74 @@ async function heartbeat(env, now) {
       SELECT 0,'up',? FROM monitor WHERE id=1 AND status='unknown'`).bind(now),
     env.DB.prepare(`UPDATE monitor SET status='up',
       last_seen=MAX(COALESCE(last_seen, 0), ?) WHERE id=1`).bind(now),
+    // Основна плата знову на зв'язку: доказ від підвалу більше не потрібний.
+    env.DB.prepare("UPDATE site SET proof_at=NULL WHERE id=1"),
   ]);
+}
+
+// Підвал лише оновлює власний рядок: подій і повідомлень не створює.
+async function basementHeartbeat(env, request, now) {
+  if (Number(request.headers.get("Content-Length") || 0) > 256) return false;
+  const uptime = (await request.json().catch(() => null))?.uptime;
+  if (!Number.isSafeInteger(uptime) || uptime < 0 || uptime > 10 * 365 * 86400) return false;
+  await env.DB.prepare(`INSERT INTO devices(id,last_seen,boot_at) VALUES (?,?,?)
+    ON CONFLICT(id) DO UPDATE SET last_seen=excluded.last_seen, boot_at=excluded.boot_at
+    WHERE excluded.last_seen>=devices.last_seen`).bind(BASEMENT_ID, now, now - uptime).run();
+  return true;
+}
+
+async function readSources(env) {
+  const row = await env.DB.prepare(`
+    SELECT m.status, m.last_seen, d.last_seen AS b_seen, d.boot_at AS b_boot,
+      s.generator, s.generator_at, s.proof_at
+    FROM monitor m LEFT JOIN devices d ON d.id=? LEFT JOIN site s ON s.id=1
+    WHERE m.id=1
+  `).bind(BASEMENT_ID).first();
+  if (!row) throw new Error("База не ініціалізована: виконайте schema.sql");
+  return row;
+}
+
+// Узгодження двох плат. Основна живиться лише від міста, підвал — від міста
+// або генератора. Якщо основна замовкла, а підвал після цього надіслав сигнал
+// і не перезапускався, живлення не пропадало: це збій зв'язку основної плати.
+// proof: null — основна на зв'язку або ще не активна; proven — світло є;
+// pending — чекаємо свіжий сигнал підвалу; none — діємо як з однією платою.
+export function assess(v, now) {
+  const mainOnline = v.last_seen != null && now - v.last_seen < OFFLINE_AFTER_SECONDS;
+  const basementOnline = v.b_seen != null && now - v.b_seen < OFFLINE_AFTER_SECONDS;
+  let proof = null;
+  if (v.last_seen != null && !mainOnline) {
+    if (v.generator || !basementOnline || v.b_boot > v.last_seen) proof = "none";
+    else if (v.b_seen >= v.last_seen + PROOF_AFTER_SECONDS) proof = "proven";
+    else proof = now < v.last_seen + PROOF_WAIT_SECONDS ? "pending" : "none";
+  }
+  return { mainOnline, basementOnline, basement: v.b_seen != null, proof };
 }
 
 // Два одночасні Cron також не створять повторне повідомлення down.
 async function checkOffline(env, now) {
   const cutoff = now - OFFLINE_AFTER_SECONDS;
+  const sources = await readSources(env);
+  const { proof } = assess(sources, now);
+  if (sources.status === "up" && (proof === "proven" || proof === "pending")) {
+    const statements = [env.DB.prepare("UPDATE monitor SET last_cron=? WHERE id=1").bind(now)];
+    // Умова на monitor не дасть записати доказ, якщо основна плата вже повернулася.
+    if (proof === "proven") statements.push(env.DB.prepare(`UPDATE site
+      SET proof_at=MAX(COALESCE(proof_at, 0), ?) WHERE id=1 AND EXISTS (
+        SELECT 1 FROM monitor WHERE id=1 AND status='up' AND last_seen<=?)`).bind(sources.b_seen, cutoff));
+    await env.DB.batch(statements);
+    return;
+  }
   await env.DB.batch([
     env.DB.prepare(`INSERT INTO events(kind, created_at)
       SELECT 'down', ? FROM monitor
       WHERE id=1 AND status='up' AND last_seen<=?`).bind(now, cutoff),
-    // Початок відключення оцінюємо за першим пропущеним сигналом.
+    // Початок відключення оцінюємо за першим пропущеним сигналом. Якщо підвал
+    // доводив наявність світла, відлік іде від його останнього доказу.
     env.DB.prepare(`INSERT INTO power_periods(event_id,kind,started_at)
-      SELECT (SELECT MAX(id) FROM events),'down',last_seen+? FROM monitor
-      WHERE id=1 AND status='up' AND last_seen<=?`).bind(HEARTBEAT_SECONDS, cutoff),
+      SELECT (SELECT MAX(id) FROM events),'down',
+        MIN(?, MAX(last_seen, COALESCE((SELECT proof_at FROM site WHERE id=1), 0)) + ?)
+      FROM monitor WHERE id=1 AND status='up' AND last_seen<=?`).bind(now, HEARTBEAT_SECONDS, cutoff),
     env.DB.prepare(`UPDATE monitor SET status='down'
       WHERE id=1 AND status='up' AND last_seen<=?`).bind(cutoff),
     env.DB.prepare("UPDATE monitor SET last_cron=? WHERE id=1").bind(now),
@@ -277,7 +381,7 @@ async function flushOutbox(env) {
 // Технічні помилки залишаються тільки в логах Cloudflare, без Telegram.
 async function reportFailure(env, error) {
   let description = String(error?.message || error);
-  for (const secret of [env.DEVICE_SECRET, env.TELEGRAM_BOT_TOKEN]) {
+  for (const secret of [env.DEVICE_SECRET, env.BASEMENT_SECRET, env.TELEGRAM_BOT_TOKEN]) {
     if (secret) description = description.split(secret).join("[SECRET]");
   }
   description = description.slice(0, 1000);
@@ -293,7 +397,7 @@ async function telegramStatus(request, env) {
   // Старий webhook обслуговує тільки власника під час оновлення.
   if (!config && !/^[a-f0-9]{64}$/.test(secret)) return new Response(null, { status: 403 });
   const { message } = await request.json();
-  const command = /^\/(status|random)(?:@([a-z0-9_]+))?$/i.exec(message?.text?.trim() || "");
+  const command = /^\/(status|random|generator_on|generator_off)(?:@([a-z0-9_]+))?$/i.exec(message?.text?.trim() || "");
   if (!command || !Number.isSafeInteger(message.chat?.id)) return new Response(null);
 
   const privateOwner = message.chat.type === "private" && message.from?.id === message.chat.id &&
@@ -310,8 +414,27 @@ async function telegramStatus(request, env) {
   const signed = config ? "light-monitor/status/v2:" + config[1] + ":" + config[2]
     : "light-monitor/status/v1:" + message.chat.id;
   if (!await crypto.subtle.verify("HMAC", key, bytes, enc.encode(signed))) return new Response(null);
+  await ensureSchema(env);
+  const name = command[1].toLowerCase();
 
-  if (command[1].toLowerCase() === "random") {
+  if (name === "generator_on" || name === "generator_off") {
+    if (!privateOwner) return new Response(null);
+    // Лише ручна позначка: повідомлень у групи не створює. Повтор команди
+    // зберігає час першого перемикання.
+    const on = name === "generator_on" ? 1 : 0;
+    const row = await env.DB.prepare(`UPDATE site SET generator=?,
+      generator_at=CASE WHEN generator=? THEN generator_at ELSE ? END
+      WHERE id=1 RETURNING generator_at`).bind(on, on, Math.floor(Date.now() / 1000)).first();
+    const since = row?.generator_at == null ? "" : " з " + kyivTime(row.generator_at);
+    const text = on
+      ? "⛽ Генератор позначено як увімкнений" + since + ".\nПідвальну плату не враховуємо, "
+        + "сповіщення лише за основною платою. Вимкнути: /generator_off"
+      : "⛽ Генератор позначено як вимкнений" + since + ".\nПідвальна плата знову допомагає "
+        + "відрізнити збій Wi-Fi основної плати від відключення.";
+    return telegramReply(env, message, { text, animationPath: null });
+  }
+
+  if (name === "random") {
     if (!privateOwner) return new Response(null);
     // Вибір прив'язаний до команди: повтор webhook зберігає GIF та категорію.
     const seed = { id: `${message.chat.id}:${message.message_id ?? crypto.randomUUID()}`,
@@ -331,33 +454,32 @@ async function telegramStatus(request, env) {
     return telegramReply(env, message, notification);
   }
 
-  const state = await env.DB.prepare(`
-    SELECT m.last_seen, p.kind, p.started_at
-    FROM monitor m LEFT JOIN power_periods p
-      ON p.event_id=(SELECT MAX(event_id) FROM power_periods)
-    WHERE m.id=1
-  `).first();
-  if (!state) throw new Error("База монітора не ініціалізована");
+  const sources = await readSources(env);
+  const period = await env.DB.prepare(
+    "SELECT kind, started_at FROM power_periods ORDER BY event_id DESC LIMIT 1"
+  ).first();
+  const state = { ...sources, kind: period?.kind, started_at: period?.started_at };
   let text = "Плата ще не надсилала сигналу.";
   let animationPath = null;
   if (state.last_seen != null) {
     const now = Math.floor(Date.now() / 1000);
-    const online = now - state.last_seen < OFFLINE_AFTER_SECONDS;
-    const when = new Intl.DateTimeFormat("uk-UA", {
-      timeZone: "Europe/Kyiv", dateStyle: "short", timeStyle: "medium",
-    }).format(new Date(state.last_seen * 1000));
-    if (online) {
+    const view = assess(state, now);
+    const cityUp = view.mainOnline || view.proof === "proven";
+    const twoSources = view.basement || Boolean(state.generator);
+    if (cityUp) {
       text = state.kind === "up"
         ? "💡 Світло є вже " + formatDuration(now - state.started_at) + "."
         : "💡 Світло є. Початок цього періоду невідомий.";
     } else {
       // До запису Cron використовуємо ту саму оцінку першого пропущеного сигналу.
-      const since = state.kind === "down" ? state.started_at : state.last_seen + HEARTBEAT_SECONDS;
-      text = "🌚 Орієнтовно без світла вже " + formatDuration(now - since) + "."
-        + "\nПлата не на зв’язку. Можлива також втрата інтернету.";
+      const since = state.kind === "down" ? state.started_at
+        : Math.max(state.last_seen, state.proof_at ?? 0) + HEARTBEAT_SECONDS;
+      text = "🌚 Орієнтовно без світла вже " + formatDuration(now - since) + ".";
+      if (!twoSources) text += "\nПлата не на зв’язку. Можлива також втрата інтернету.";
     }
+    if (twoSources) text += "\n" + sourceLines(state, view, now).join("\n");
     if (!chatList(env, "TELEGRAM_SIMPLE_CHAT_IDS").includes(String(message.chat.id))) {
-      const kind = online ? "up" : "down";
+      const kind = cityUp ? "up" : "down";
       const start = state.kind === kind ? state.started_at : state.last_seen + HEARTBEAT_SECONDS;
       const notification = await buildNotification({
         id: `${message.chat.id}:${message.message_id ?? "status"}`,
@@ -366,9 +488,46 @@ async function telegramStatus(request, env) {
       animationPath = notification.animationPath;
       text = notification.text + "\n" + text;
     }
-    text += "\nОстанній сигнал: " + when + " (Київ).";
+    text += (twoSources ? "\nОстанній сигнал основної плати: " : "\nОстанній сигнал: ")
+      + kyivTime(state.last_seen) + " (Київ).";
   }
   return telegramReply(env, message, { text, animationPath });
+}
+
+function kyivTime(seconds) {
+  return new Intl.DateTimeFormat("uk-UA", {
+    timeZone: "Europe/Kyiv", dateStyle: "short", timeStyle: "medium",
+  }).format(new Date(seconds * 1000));
+}
+
+function formatAge(seconds) {
+  return seconds < 60 ? Math.max(0, seconds) + " с" : formatDuration(seconds);
+}
+
+// Обидва джерела окремо та спільний висновок; розбіжність показуємо явно.
+function sourceLines(state, view, now) {
+  const lines = ["🏠 Основна плата: " + (view.mainOnline ? "на зв’язку" : "немає сигналу")
+    + ", сигнал " + formatAge(now - state.last_seen) + " тому."];
+  if (view.basement) {
+    lines.push("🏚 Підвал: " + (view.basementOnline ? "живлення є" : "немає сигналу")
+      + ", сигнал " + formatAge(now - state.b_seen) + " тому.");
+  }
+  if (state.generator) {
+    lines.push("⛽ Генератор: увімкнено вручну"
+      + (state.generator_at == null ? "" : " " + kyivTime(state.generator_at)) + ".");
+  }
+  if (view.mainOnline && view.basement && !view.basementOnline) {
+    lines.push("⚠️ Підвал не на зв’язку: перевірте плату, автомат або інтернет у підвалі.");
+  } else if (!view.mainOnline && view.basementOnline) {
+    lines.push(state.generator ? "Підвал живиться від генератора."
+      : view.proof === "proven" ? "⚠️ Розбіжність: основна плата мовчить, а підвал живився без "
+        + "перерви. Найімовірніше, це збій Wi-Fi основної плати, а світло є."
+      : view.proof === "pending" ? "⏳ Основна плата мовчить, підвал поки має живлення. "
+        + "Уточнюємо за наступним сигналом підвалу."
+      : "⚠️ Розбіжність: основна плата мовчить, а підвал має живлення після перерви. "
+        + "Можливо, працює генератор (/generator_on) або світло щойно повернулося.");
+  }
+  return lines;
 }
 
 async function telegramReply(env, message, { text, animationPath }) {
@@ -404,12 +563,23 @@ export default {
       }
       const expectedMethod = path === "/status" ? "GET" : "POST";
       if (request.method !== expectedMethod) return json({ error: "Method not allowed" }, 405);
-      if (!await authorized(request, env)) return json({ error: "Unauthorized" }, 401);
+      const device = await authenticate(request, env);
+      // Підвальний секрет дозволяє лише heartbeat.
+      if (!device || (device !== "main" && path !== "/heartbeat")) {
+        return json({ error: "Unauthorized" }, 401);
+      }
       validate(env);
+      await ensureSchema(env);
       const now = Math.floor(Date.now() / 1000);
+      if (device === BASEMENT_ID) {
+        if (!await basementHeartbeat(env, request, now)) return json({ error: "Bad request" }, 400);
+        return json({ ok: true, action: "heartbeat", device, server_time: now });
+      }
       if (path === "/status") {
         const state = await env.DB.prepare("SELECT status,last_seen,last_cron FROM monitor WHERE id=1").first();
         if (!state) throw new Error("База не ініціалізована: виконайте schema.sql");
+        const sources = await readSources(env);
+        const view = assess(sources, now);
         const queue = await env.DB.prepare(
           "SELECT COUNT(*) AS pending FROM deliveries WHERE delivered_at IS NULL"
         ).first();
@@ -417,7 +587,10 @@ export default {
           "SELECT COUNT(*) AS unqueued_events FROM events WHERE queued=0"
         ).first();
         return json({ ...state, ...queue, ...unqueued, server_time: now,
-          offline_after_seconds: OFFLINE_AFTER_SECONDS });
+          offline_after_seconds: OFFLINE_AFTER_SECONDS,
+          basement_last_seen: sources.b_seen, basement_boot_at: sources.b_boot,
+          generator: Boolean(sources.generator), generator_at: sources.generator_at,
+          proof: view.proof });
       }
       if (path === "/heartbeat") {
         await heartbeat(env, now);
@@ -436,6 +609,7 @@ export default {
   async scheduled(controller, env, ctx) {
     try {
       validate(env);
+      await ensureSchema(env);
       // Реальний час виконання: запланований запуск міг затриматися.
       await checkOffline(env, Math.floor(Date.now() / 1000));
       await flushOutbox(env);

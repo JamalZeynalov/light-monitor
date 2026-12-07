@@ -97,6 +97,11 @@ def last_signal():
     print(f"Останній сигнал: {stamp:%d.%m.%Y %H:%M:%S} (Київ), {age} тому.")
     status = {"up": "на зв’язку", "down": "сигнал зник"}.get(result["status"], "очікування")
     print(f"Стан за даними монітора: {status}.")
+    basement = result.get("basement_last_seen")
+    if basement is not None:
+        print(f"Підвал: останній сигнал {max(0, result['server_time'] - basement)} с тому.")
+    if result.get("generator"):
+        print("Генератор позначено як увімкнений (/generator_off — вимкнути).")
 
 
 def server():

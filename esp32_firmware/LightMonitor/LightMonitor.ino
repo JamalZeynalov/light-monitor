@@ -7,8 +7,17 @@
 #include <WebServer.h>
 #include <ESPmDNS.h>
 #include <time.h>
+#include <esp_timer.h>
 #include "config.h"
 #include "trusted_roots.h"
+
+// Основна плата: DEVICE_ID не задано (старий config.h) або "main".
+// Підвальна плата: #define DEVICE_ID "basement" у config.h і власний DEVICE_SECRET.
+#ifndef DEVICE_ID
+#define DEVICE_ID "main"
+#endif
+const bool IS_MAIN = String(DEVICE_ID) == "main";
+const String HOSTNAME = IS_MAIN ? String("light-monitor") : String("light-monitor-") + DEVICE_ID;
 
 constexpr uint32_t HEARTBEAT_MS = 60000;
 constexpr uint32_t RETRY_MS = 15000;
@@ -25,6 +34,7 @@ void showStatus() {
     "<meta name='viewport' content='width=device-width,initial-scale=1'>"
     "<meta http-equiv='refresh' content='10'><title>Світло вдома</title>"
     "<body style='font:20px sans-serif;padding:24px'><h1>🏡 Світло вдома</h1>";
+  page += "<p>Плата: " + String(DEVICE_ID) + "</p>";
   page += WiFi.status() == WL_CONNECTED ? "<p>Wi-Fi підключено ✅</p>" : "<p>Wi-Fi недоступний</p>";
   page += "<p>IP: " + WiFi.localIP().toString() + "</p>";
   if (hasSuccess) page += "<p>Сервер прийняв сигнал " + String((millis()-lastSuccess)/1000) + " с тому.</p>";
@@ -41,7 +51,7 @@ void showStatus() {
 void configureWifi(bool forcePortal) {
   statusServer.stop();
   wifiManager.setDebugOutput(false); // Не друкуємо паролі та секрети.
-  wifiManager.setHostname("light-monitor");
+  wifiManager.setHostname(HOSTNAME.c_str());
   wifiManager.setConnectTimeout(20);
   wifiManager.setConfigPortalTimeout(180);
   Serial.println("Wi-Fi setup: LightMonitor-Setup; open http://192.168.4.1");
@@ -72,18 +82,26 @@ bool sendHeartbeat() {
   http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
   if (!http.begin(tls, String(WORKER_URL) + "/heartbeat")) return false;
   http.addHeader("Authorization", String("Bearer ") + DEVICE_SECRET);
-  lastHttpCode = http.POST(String(""));
-  String body = lastHttpCode == 200 ? http.getString() : String("");
+  // Uptime показує серверу, чи не зникало живлення плати між сигналами.
+  // 64-бітний таймер не переповнюється, на відміну від millis() через 49 днів.
+  String body = "";
+  if (!IS_MAIN) {
+    http.addHeader("X-Device-Id", DEVICE_ID);
+    http.addHeader("Content-Type", "application/json");
+    body = "{\"uptime\":" + String((unsigned long)(esp_timer_get_time() / 1000000ULL)) + "}";
+  }
+  lastHttpCode = http.POST(body);
+  String reply = lastHttpCode == 200 ? http.getString() : String("");
   http.end();
   Serial.printf("Heartbeat HTTP: %d\n", lastHttpCode);
   // Worker повертає компактний JSON. Помилкову HTML-сторінку не рахуємо успіхом.
-  return lastHttpCode == 200 && body.indexOf("\"ok\":true") >= 0;
+  return lastHttpCode == 200 && reply.indexOf("\"ok\":true") >= 0;
 }
 
 void setup() {
   Serial.begin(115200);
   pinMode(WIFI_SETUP_BUTTON_PIN, INPUT_PULLUP);
-  WiFi.setHostname("light-monitor");
+  WiFi.setHostname(HOSTNAME.c_str());
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
   configureWifi(false);
@@ -91,7 +109,7 @@ void setup() {
   configTime(0, 0, "pool.ntp.org", "time.cloudflare.com", "time.google.com");
   statusServer.on("/", HTTP_GET, showStatus);
   statusServer.begin();
-  MDNS.begin("light-monitor");
+  MDNS.begin(HOSTNAME.c_str());
   MDNS.addService("http", "tcp", 80);
   Serial.print("Status page: http://");
   Serial.println(WiFi.localIP());
