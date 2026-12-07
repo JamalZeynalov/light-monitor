@@ -210,12 +210,12 @@ const ANIMATIONS = {
   "down": [
     "power-off/bunny-rabbit.gif",
     "power-off/chappelle-dave.gif",
+    "power-off/frog-candle.gif",
     "power-off/kermit-darkside.gif",
     "power-off/lights-out-power-outage.gif",
     "power-off/no-power-power-outage (1).gif",
     "power-off/no-power-power-outage.gif",
     "power-off/power-outage-moes-bar.gif",
-    "power-off/sad-squidward-squidward.gif",
     "power-off/turn-off-shut-off.gif",
     "power-off/why-cat.gif"
   ]

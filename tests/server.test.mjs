@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import worker, { buildNotification } from '../worker.js';
 
 class D1 {
@@ -520,4 +520,29 @@ test('basement fault while city power is on is shown only in /status', async () 
   assert.match(status, /Підвал не на зв’язку/);
   const json = await (await request(env, '/status')).json();
   assert.equal(json.basement_last_seen, now - 300); assert.equal(json.generator, false);
+});
+
+// Telegram показує однокадровий GIF як файл, а не як анімацію.
+function gifFrames(bytes) {
+  let i = 13, frames = 0;
+  if (bytes[10] & 0x80) i += 3 * 2 ** ((bytes[10] & 7) + 1);
+  while (i < bytes.length && bytes[i] !== 0x3b) {
+    if (bytes[i] === 0x21) i += 2;
+    else if (bytes[i] === 0x2c) {
+      frames++;
+      const flags = bytes[i + 9];
+      i += 10 + (flags & 0x80 ? 3 * 2 ** ((flags & 7) + 1) : 0) + 1;
+    } else throw new Error('Пошкоджений GIF');
+    while (bytes[i]) i += bytes[i] + 1;
+    i++;
+  }
+  return frames;
+}
+
+test('every GIF in media is animated, so Telegram never sends it as a file', () => {
+  for (const folder of ['power-on', 'power-off']) {
+    for (const name of readdirSync('media/' + folder).filter(n => n.endsWith('.gif'))) {
+      assert.ok(gifFrames(readFileSync(`media/${folder}/${name}`)) > 1, folder + '/' + name);
+    }
+  }
 });
