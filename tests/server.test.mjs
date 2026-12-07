@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { readFileSync } from 'node:fs';
-import worker from '../worker.js';
+import worker, { buildNotification } from '../worker.js';
 
 class D1 {
   constructor() { this.db = new DatabaseSync(':memory:'); this.db.exec(readFileSync('schema.sql','utf8')); }
@@ -29,7 +29,9 @@ Date.now=()=>now*1000;
 let messages=[];
 let rejectChat=null;
 globalThis.fetch=async (_url,options)=>{
-  const body=JSON.parse(options.body);
+  const body = options.body instanceof FormData
+    ? Object.fromEntries(options.body.entries()) : JSON.parse(options.body);
+  body.apiMethod = _url.split('/').pop();
   messages.push(body);
   if(body.chat_id===rejectChat) return Response.json({ok:false,parameters:{retry_after:120}}, {status:429});
   return Response.json({ok:true});
@@ -109,4 +111,231 @@ test('second line measures physical signal intervals, independent of manual mess
   now+=133*60; rejectChat=null; await request(env,'/heartbeat'); await cron(env);
   assert.ok(messages.filter(x=>x.text===down.text).length>=2);
   assert.equal(messages.filter(x=>x.text.endsWith('🌚 Без світла були 2 год 15 хв.')).length,2);
+});
+
+test('private status verifies the owner, ignores other chats and reflects signal age', async () => {
+  const env = environment();
+  const { createHmac } = await import('node:crypto');
+  const signature = createHmac('sha256', env.TELEGRAM_BOT_TOKEN)
+    .update('light-monitor/status/v1:123').digest('hex');
+  function ask(id, type='private', header=signature) {
+    return worker.fetch(new Request('https://example.test/telegram', {
+      method: 'POST', headers: {'X-Telegram-Bot-Api-Secret-Token':header},
+      body: JSON.stringify({message:{text:'/status',chat:{id,type},from:{id}}}),
+    }), env, {waitUntil(){}});
+  }
+  assert.equal((await ask(123,'private','')).status,403);
+  assert.equal(await (await ask(123,'private','0'.repeat(64))).text(),'');
+  assert.equal(await (await ask(124)).text(),'');
+  assert.equal(await (await ask(-123,'group')).text(),'');
+  assert.match((await (await ask(123)).json()).text,/ще не надсилала/);
+  await request(env,'/heartbeat');
+  const reply = await (await ask(123)).json();
+  assert.equal(reply.chat_id,123); assert.equal(reply.method,'sendMessage');
+  assert.match(reply.text,/Світло є.*\nОстанній сигнал:/s);
+  now+=65*60;
+  await request(env,'/heartbeat');
+  assert.match((await (await ask(123)).json()).text,/Світло є вже 1 год 5 хв/);
+  now+=120;
+  const beforeCron = (await (await ask(123)).json()).text;
+  assert.match(beforeCron,/без світла вже 1 хв/);
+  assert.equal(messages.length,0);
+  await cron(env);
+  assert.equal((await (await ask(123)).json()).text,beforeCron);
+  now+=60;
+  assert.match((await (await ask(123)).json()).text,/без світла вже 2 хв/);
+  await request(env,'/heartbeat');
+  assert.match((await (await ask(123)).json()).text,/Світло є вже менше хвилини/);
+});
+
+test('status replies in the requesting group or topic for any member; only owner in private', async()=>{
+  const env=environment();
+  const {createHmac}=await import('node:crypto');
+  const mac=createHmac('sha256',env.TELEGRAM_BOT_TOKEN).update('light-monitor/status/v2:123:my_bot').digest('hex');
+  const secret='v2_123_my_bot_'+mac;
+  async function ask(id,type,sender,text,extra={},header=secret) {
+    const response=await worker.fetch(new Request('https://example.test/telegram',{
+      method:'POST',headers:{'X-Telegram-Bot-Api-Secret-Token':header},
+      body:JSON.stringify({message:{chat:{id,type},from:{id:sender},text,...extra}})
+    }),env,{waitUntil(){}});
+    return response.text();
+  }
+  env.TELEGRAM_SIMPLE_CHAT_IDS='[-81]';
+  await request(env,'/heartbeat');
+  const short=JSON.parse(await ask(-81,'group',456,'/status')).text;
+  const normal=JSON.parse(await ask(-92,'supergroup',456,'/status')).text;
+  assert.match(short,/^💡 Світло є вже/);
+  assert.ok(normal.endsWith('\n'+short));
+  assert.equal(JSON.parse(await ask(123,'private',123,'/status')).text,normal);
+  for (const [id,type,cmd,extra] of [[-81,'group','/status',{}],
+      [-92,'supergroup','/status@My_Bot',{is_topic_message:true,message_thread_id:37}]]) {
+    const reply=JSON.parse(await ask(id,type,456,cmd,extra));
+    assert.equal(reply.chat_id,id); assert.equal(reply.method,'sendMessage');
+    assert.equal(reply.message_thread_id,extra.message_thread_id);
+  }
+  assert.equal(await ask(-81,'group',456,'/status@AnotherBot'),'');
+  assert.equal(await ask(-81,'group',456,'/status',{},secret.replace(mac,'0'.repeat(64))),'');
+  assert.equal(await ask(456,'private',456,'/status'),'');
+  assert.equal(JSON.parse(await ask(123,'private',123,'/status')).chat_id,123);
+  assert.equal(messages.length,0);
+});
+
+test('two-line simple transitions, standard jokes and no duplicates across lists', async()=>{
+  const env=environment();
+  env.TELEGRAM_CHAT_IDS='[-11,-22]';
+  env.TELEGRAM_SIMPLE_CHAT_IDS='["-22",-33]';
+  await request(env,'/heartbeat');
+  now+=191*60; await request(env,'/heartbeat');
+  now+=120; await cron(env);
+  now+=45*60; await request(env,'/heartbeat');
+  const texts=id=>messages.filter(x=>x.chat_id===id).map(x=>x.text);
+  const preview=['🌚 Світло зникло.\nСвітло було 3 год 12 хв.',
+                 '💡 Світло є.\nБез світла були 46 хв.'];
+  for(const id of ['-22','-33']) assert.deepEqual(texts(id),preview);
+  const standard=texts('-11');
+  assert.equal(standard.length,2);
+  assert.match(standard[0],/^🌚 .+\n💡 Світло було 3 год 12 хв\.$/);
+  assert.match(standard[1],/^💡 .+\n🌚 Без світла були 46 хв\.$/);
+  for(let i=0;i<2;i++) assert.notEqual(standard[i].split('\n')[0],preview[i].split('\n')[0]);
+  assert.equal(messages.length,6);
+});
+
+
+test('GIF delivery uses real assets and captions; simple groups receive text; retry retains GIF', async () => {
+  const env = environment();
+  env.TELEGRAM_CHAT_IDS = '[111]';
+  env.TELEGRAM_SIMPLE_CHAT_IDS = '[222]';
+  env.ASSETS = { async fetch(request) {
+    const path = decodeURIComponent(new URL(request.url).pathname);
+    return new Response(readFileSync('media' + path));
+  } };
+  await request(env, '/heartbeat');
+  now += 120;
+  rejectChat = '111';
+  await cron(env);
+  const first = messages.find(m => m.chat_id === '111');
+  assert.equal(first.apiMethod, 'sendAnimation');
+  assert.equal(first.caption, '🌚 Світло вимкнули через нашу недостатню русофобію!\n💡 Світло було 1 хв.');
+  assert.ok(first.animation.size > 0);
+  assert.equal(first.animation.type, 'image/gif');
+  const simple = messages.find(m => m.chat_id === '222');
+  assert.equal(simple.apiMethod, 'sendMessage');
+  assert.equal(simple.text, '🌚 Світло зникло.\nСвітло було 1 хв.');
+  rejectChat = null;
+  now += 120;
+  await cron(env);
+  assert.equal(messages.length, 3);
+  assert.equal(messages[2].animation.name, first.animation.name);
+  assert.equal(messages[2].caption, first.caption);
+  await request(env, '/heartbeat');
+  const restored = messages.find(m => m.caption?.startsWith('💡'));
+  assert.equal(restored.caption, '💡 Світло повернулося, Фазенда кайфує!\n🌚 Без світла були 3 хв.');
+});
+
+test('missing asset falls back to text without losing alert', async () => {
+  const env = environment();
+  env.ASSETS = { async fetch() { return new Response(null, { status: 404 }); } };
+  await request(env, '/test');
+  assert.equal(messages.length, 2);
+  assert.ok(messages.every(m => m.apiMethod === 'sendMessage' && m.text.startsWith('🧪 ТЕСТ\n')));
+});
+
+test('all selected GIF paths exist and test captions match the selected category', async () => {
+  const paths = new Set();
+  for (let id = 0; id < 300; id++) {
+    const message = await buildNotification({ id, kind: 'test', created_at: 2000000000 });
+    paths.add(message.animationPath);
+    const bytes = readFileSync('media/' + message.animationPath);
+    assert.match(bytes.subarray(0, 6).toString(), /^GIF8[79]a$/);
+    assert.equal(message.text.startsWith('🧪 ТЕСТ\n💡'), message.animationPath.startsWith('power-on/'));
+  }
+  assert.equal(paths.size, 20);
+});
+
+test('/status returns current-state GIF only to requesting chat/topic, with text fallback', async () => {
+  const env = environment();
+  const { createHmac } = await import('node:crypto');
+  const mac = createHmac('sha256', env.TELEGRAM_BOT_TOKEN)
+    .update('light-monitor/status/v2:123:my_bot').digest('hex');
+  const assetPaths = [];
+  env.ASSETS = { async fetch(request) {
+    const path = decodeURIComponent(new URL(request.url).pathname);
+    assetPaths.push(path);
+    return new Response(readFileSync('media' + path));
+  } };
+  env.TELEGRAM_SIMPLE_CHAT_IDS = '[-81]';
+  async function ask(id, type, extra = {}) {
+    return worker.fetch(new Request('https://example.test/telegram', {
+      method: 'POST', headers: { 'X-Telegram-Bot-Api-Secret-Token': 'v2_123_my_bot_' + mac },
+      body: JSON.stringify({ message: { text: '/status@my_bot', message_id: 29,
+        date: now, chat: { id, type }, from: { id: 123 }, ...extra } }),
+    }), env, { waitUntil() {} });
+  }
+  assert.match((await (await ask(123, 'private')).json()).text, /ще не надсилала/);
+  await request(env, '/heartbeat');
+  const positive = await (await ask(123, 'private')).formData();
+  assert.equal(positive.get('method'), 'sendAnimation');
+  assert.equal(positive.get('chat_id'), '123');
+  assert.match(positive.get('caption'), /Світло є вже/);
+  assert.ok(positive.get('animation').size > 0);
+  assert.ok(assetPaths.at(-1).startsWith('/power-on/'));
+  now += 120;
+  const negative = await (await ask(-92, 'supergroup', {
+    is_topic_message: true, message_thread_id: 37,
+  })).formData();
+  assert.equal(negative.get('chat_id'), '-92');
+  assert.equal(negative.get('message_thread_id'), '37');
+  assert.match(negative.get('caption'), /без світла вже 1 хв/);
+  assert.ok(assetPaths.at(-1).startsWith('/power-off/'));
+  const short = await (await ask(-81, 'group')).json();
+  assert.equal(short.method, 'sendMessage');
+  env.ASSETS = { async fetch() { throw new Error('asset unavailable'); } };
+  assert.equal((await (await ask(123, 'private')).json()).method, 'sendMessage');
+  assert.equal(await (await ask(456, 'private')).text(), '');
+  assert.equal(messages.length, 0); // webhook-відповідь, жодної розсилки.
+});
+
+test('/random previews both categories only for owner without changing monitor or sending alerts', async () => {
+  const env = environment();
+  const { createHmac } = await import('node:crypto');
+  const mac = createHmac('sha256', env.TELEGRAM_BOT_TOKEN)
+    .update('light-monitor/status/v2:123:my_bot').digest('hex');
+  env.ASSETS = { async fetch(request) {
+    return new Response(readFileSync('media' + decodeURIComponent(new URL(request.url).pathname)));
+  } };
+  async function ask(id, type, messageId, command = '/random', signature = mac) {
+    return worker.fetch(new Request('https://example.test/telegram', {
+      method: 'POST', headers: { 'X-Telegram-Bot-Api-Secret-Token': 'v2_123_my_bot_' + signature },
+      body: JSON.stringify({ message: { text: command, message_id: messageId, date: now,
+        chat: { id, type }, from: { id } } }),
+    }), env, { waitUntil() {} });
+  }
+  assert.equal(await (await ask(-92, 'group', 1)).text(), '');
+  assert.equal(await (await ask(456, 'private', 1)).text(), '');
+  assert.equal(await (await ask(123, 'private', 1, '/random@another_bot')).text(), '');
+  assert.equal(await (await ask(123, 'private', 1, '/random', '0'.repeat(64))).text(), '');
+  await request(env, '/heartbeat'); now += 120; await cron(env);
+  now += 300; await request(env, '/heartbeat');
+  const before = JSON.stringify(env.DB.db.prepare('SELECT * FROM monitor').all());
+  const eventsBefore = env.DB.db.prepare('SELECT COUNT(*) AS n FROM events').get().n;
+  messages = [];
+  const categories = new Set();
+  for (let id = 1; id <= 20; id++) {
+    const reply = await (await ask(123, 'private', id)).formData();
+    assert.equal(reply.get('method'), 'sendAnimation');
+    assert.equal(reply.get('chat_id'), '123');
+    const text = reply.get('caption');
+    assert.doesNotMatch(text, /ТЕСТ|Останній сигнал/);
+    const up = text.startsWith('💡');
+    categories.add(up);
+    assert.ok(text.endsWith(up ? '🌚 Без світла були 6 хв.' : '💡 Світло було 1 хв.'));
+    assert.ok(readFileSync('media/' + (up ? 'power-on/' : 'power-off/') + reply.get('animation').name).length > 0);
+    const repeated = await (await ask(123, 'private', id)).formData();
+    assert.equal(repeated.get('caption'), text);
+    assert.equal(repeated.get('animation').name, reply.get('animation').name);
+  }
+  assert.equal(categories.size, 2);
+  assert.equal(JSON.stringify(env.DB.db.prepare('SELECT * FROM monitor').all()), before);
+  assert.equal(env.DB.db.prepare('SELECT COUNT(*) AS n FROM events').get().n, eventsBefore);
+  assert.equal(messages.length, 0);
 });

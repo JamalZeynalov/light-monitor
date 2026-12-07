@@ -13,3 +13,6 @@ __pycache__/
 *.elf
 *.map
 build/
+
+.wrangler/
+wrangler.jsonc

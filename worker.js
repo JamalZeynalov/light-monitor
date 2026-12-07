@@ -17,13 +17,19 @@ function json(body, status = 200) {
   return Response.json(body, { status, headers: { "Cache-Control": "no-store" } });
 }
 
-function recipients(env) {
-  const ids = JSON.parse(env.TELEGRAM_CHAT_IDS || "[]");
-  if (!Array.isArray(ids) || !ids.length || ids.length > 10 ||
-      ids.some(id => !/^-?\d+$/.test(String(id)) || String(id) === "0")) {
-    throw new Error("TELEGRAM_CHAT_IDS: потрібен JSON-масив із 1–10 числових chat ID");
+function chatList(env, name) {
+  const ids = JSON.parse(env[name] || "[]");
+  if (!Array.isArray(ids) || ids.some(id => !/^-?[1-9]\d*$/.test(String(id)))) {
+    throw new Error(name + ": потрібен JSON-масив числових chat ID");
   }
-  return [...new Set(ids.map(String))];
+  return ids.map(String);
+}
+
+function recipients(env) {
+  const simple = new Set(chatList(env, "TELEGRAM_SIMPLE_CHAT_IDS"));
+  const ids = [...new Set([...chatList(env, "TELEGRAM_CHAT_IDS"), ...simple])];
+  if (!ids.length || ids.length > 10) throw new Error("Потрібно від 1 до 10 різних отримувачів");
+  return { ids, simple };
 }
 
 function validate(env) {
@@ -81,19 +87,48 @@ async function checkOffline(env, now) {
   ]);
 }
 
-// Додавайте нові тексти до відповідного списку. Картинки не використовуємо.
-const POWER_ON_MESSAGES = [
-  "💡 Світло є! Дайте батареям 🔋 зарядитись і запускайте прання 🧺",
-  "💡 Світло є! Вмикайте бойлер і готуйте їсти 🥘",
-  "💡 Світло повернулося! Заряджаємо батареї 🔋. Павербанки — на зарядку, чайник — на старт!",
-];
-const POWER_OFF_MESSAGES = [
-  "🌚 Світло вимкнули. Вдома романтичний режим 🕯",
-  "🌚 Світло пішло погуляти. Миші 🐀 перегризли дроти, єноти лагодять 🦝!",
-  "🌚 Світло вимкнули. Бойлери й пралку вимикаємо, дістаємо ліхтарики! 🏡",
-];
+// Постійні підписи; випадково змінюється лише GIF.
+const POWER_ON_MESSAGES = ["💡 Світло повернулося, Фазенда кайфує!"];
+const POWER_OFF_MESSAGES = ["🌚 Світло вимкнули через нашу недостатню русофобію!"];
+const ANIMATIONS = {
+  "up": [
+    "power-on/cat.gif",
+    "power-on/catlamp-catdetti.gif",
+    "power-on/dog-smile.gif",
+    "power-on/happy-birthday.gif",
+    "power-on/happy-dance.gif",
+    "power-on/happy-guy-dancing.gif",
+    "power-on/happy-happy-happy.gif",
+    "power-on/pointing-viralhog.gif",
+    "power-on/pokemon-pikachu.gif",
+    "power-on/the-weeknd-blinding-lights.gif"
+  ],
+  "down": [
+    "power-off/bunny-rabbit.gif",
+    "power-off/chappelle-dave.gif",
+    "power-off/kermit-darkside.gif",
+    "power-off/lights-out-power-outage.gif",
+    "power-off/no-power-power-outage (1).gif",
+    "power-off/no-power-power-outage.gif",
+    "power-off/power-outage-moes-bar.gif",
+    "power-off/sad-squidward-squidward.gif",
+    "power-off/turn-off-shut-off.gif",
+    "power-off/why-cat.gif"
+  ]
+};
 
-async function eventText(event) {
+function formatDuration(seconds) {
+  const minutes = Math.max(0, Math.floor(seconds / 60));
+  const hours = Math.floor(minutes / 60);
+  return [hours && `${hours} год`, minutes % 60 && `${minutes % 60} хв`]
+    .filter(Boolean).join(" ") || "менше хвилини";
+}
+
+const SIMPLE_ON = "💡 Світло є.";
+const SIMPLE_OFF = "🌚 Світло зникло.";
+
+async function eventTitle(event, simple) {
+  if (simple && event.kind !== "test") return event.kind === "up" ? SIMPLE_ON : SIMPLE_OFF;
   const choices = event.kind === "test"
     ? [...POWER_ON_MESSAGES, ...POWER_OFF_MESSAGES]
     : event.kind === "up" ? POWER_ON_MESSAGES : POWER_OFF_MESSAGES;
@@ -103,25 +138,65 @@ async function eventText(event) {
     new TextEncoder().encode(`${event.id}:${event.created_at}:${event.kind}`));
   const index = new DataView(digest).getUint32(0) % choices.length;
   const prefix = event.kind === "test" ? "🧪 ТЕСТ\n" : "";
-  const main = `${prefix}${choices[index]}`;
+  const title = simple ? (index < POWER_ON_MESSAGES.length ? SIMPLE_ON : SIMPLE_OFF) : choices[index];
+  return prefix + title;
+}
+
+async function eventText(event, simple) {
+  const main = await eventTitle(event, simple);
   if (event.started_at == null) return main; // Тест або ручне повідомлення.
   if (event.previous_start == null) return main + "\n⏱ Початок попереднього періоду невідомий.";
-  const minutes = Math.max(0, Math.floor((event.started_at - event.previous_start) / 60));
-  const hours = Math.floor(minutes / 60);
-  const duration = [hours && `${hours} год`, minutes % 60 && `${minutes % 60} хв`]
-    .filter(Boolean).join(" ") || "менше хвилини";
-  return main + "\n" + (event.kind === "up" ? "🌚 Без світла були " : "💡 Світло було ") + duration + ".";
+  const duration = formatDuration(event.started_at - event.previous_start);
+  const up = event.kind === "up";
+  const icon = simple ? "" : up ? "🌚 " : "💡 ";
+  return main + "\n" + icon + (up ? "Без світла були " : "Світло було ") + duration + ".";
+}
+
+// Одна подія завжди отримує той самий GIF, зокрема при повторній доставці.
+export async function buildNotification(event, simple = false) {
+  const digest = await crypto.subtle.digest("SHA-256",
+    new TextEncoder().encode(`${event.id}:${event.created_at}:${event.kind}`));
+  const random = new DataView(digest).getUint32(0);
+  const kind = event.kind === "test" ? (random % 2 === 0 ? "up" : "down") : event.kind;
+  const resolved = { ...event, kind };
+  const text = (event.kind === "test" ? "🧪 ТЕСТ\n" : "") + await eventText(resolved, simple);
+  const choices = ANIMATIONS[kind];
+  return { text, animationPath: simple ? null : choices[Math.floor(random / 2) % choices.length] };
+}
+
+// GIF читаємо з Cloudflare Static Assets і завантажуємо в Telegram з підписом.
+// Без ASSETS або при недоступному файлі доставляємо текстове сповіщення.
+async function telegramPayload(env, chatId, notification) {
+  if (notification.animationPath && env.ASSETS) {
+    try {
+      const url = new URL(notification.animationPath, "https://assets.local/");
+      const asset = await env.ASSETS.fetch(new Request(url));
+      if (!asset.ok) throw new Error("GIF unavailable");
+      const form = new FormData();
+      form.set("chat_id", String(chatId));
+      form.set("caption", notification.text);
+      form.set("animation", new Blob([await asset.arrayBuffer()], { type: "image/gif" }),
+        notification.animationPath.split("/").pop());
+      return { method: "sendAnimation", options: { body: form }, timeout: 20000 };
+    } catch {
+      console.error("GIF asset unavailable; sending text", { chatId });
+    }
+  }
+  return { method: "sendMessage", timeout: SEND_TIMEOUT_MS, options: {
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ chat_id: chatId, text: notification.text }),
+  } };
 }
 
 // Помилка одного чату не перериває доставку іншим. HTTP 429 враховується.
-async function sendTelegram(env, chatId, text) {
+async function sendTelegram(env, chatId, notification) {
   try {
+    const payload = await telegramPayload(env, chatId, notification);
     const response = await fetch(
-      `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+      `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/${payload.method}`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ chat_id: chatId, text }),
-        signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
+        ...payload.options,
+        signal: AbortSignal.timeout(payload.timeout),
       });
     const result = await response.json();
     if (response.ok && result.ok === true) return { ok: true };
@@ -136,7 +211,7 @@ async function sendTelegram(env, chatId, text) {
 }
 
 async function flushOutbox(env) {
-  const ids = recipients(env);
+  const { ids, simple } = recipients(env);
   const { results: events } = await env.DB.prepare(
     "SELECT id FROM events WHERE queued=0 ORDER BY id LIMIT 3"
   ).all();
@@ -179,7 +254,7 @@ async function flushOutbox(env) {
       `).bind(now + 90, lease, row.event_id, row.chat_id, now, now).first();
       if (!claim) return; // Цю доставку вже обробляє інший виклик Worker.
       const result = await sendTelegram(env, row.chat_id,
-        await eventText({ ...row, id: row.event_id }));
+        await buildNotification({ ...row, id: row.event_id }, simple.has(String(row.chat_id))));
       const finished = Math.floor(Date.now() / 1000);
       if (result.ok) {
         await env.DB.prepare(`UPDATE deliveries
@@ -210,10 +285,116 @@ async function reportFailure(env, error) {
 
 }
 
+// Підпис Telegram підтверджує джерело запиту, а тип чату визначає доступ.
+async function telegramStatus(request, env) {
+  if (request.method !== "POST") return new Response(null, { status: 405 });
+  const secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token") || "";
+  const config = /^v2_([1-9]\d{0,15})_([a-z0-9_]{1,32})_([a-f0-9]{64})$/.exec(secret);
+  // Старий webhook обслуговує тільки власника під час оновлення.
+  if (!config && !/^[a-f0-9]{64}$/.test(secret)) return new Response(null, { status: 403 });
+  const { message } = await request.json();
+  const command = /^\/(status|random)(?:@([a-z0-9_]+))?$/i.exec(message?.text?.trim() || "");
+  if (!command || !Number.isSafeInteger(message.chat?.id)) return new Response(null);
+
+  const privateOwner = message.chat.type === "private" && message.from?.id === message.chat.id &&
+    message.chat.id > 0 && (!config || String(message.chat.id) === config[1]);
+  const group = message.chat.type === "group" || message.chat.type === "supergroup";
+  if (!privateOwner && !(config && group)) return new Response(null);
+  if (command[2] && command[2].toLowerCase() !== config?.[2]) return new Response(null);
+
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey("raw", enc.encode(env.TELEGRAM_BOT_TOKEN),
+    { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
+  const signature = config ? config[3] : secret;
+  const bytes = Uint8Array.from(signature.match(/../g), pair => parseInt(pair, 16));
+  const signed = config ? "light-monitor/status/v2:" + config[1] + ":" + config[2]
+    : "light-monitor/status/v1:" + message.chat.id;
+  if (!await crypto.subtle.verify("HMAC", key, bytes, enc.encode(signed))) return new Response(null);
+
+  if (command[1].toLowerCase() === "random") {
+    if (!privateOwner) return new Response(null);
+    // Вибір прив'язаний до команди: повтор webhook зберігає GIF та категорію.
+    const seed = { id: `${message.chat.id}:${message.message_id ?? crypto.randomUUID()}`,
+      created_at: message.date ?? 0, kind: "test" };
+    const sample = await buildNotification(seed);
+    const kind = sample.animationPath.startsWith("power-on/") ? "up" : "down";
+    // Тривалість беремо з останнього реального завершеного періоду цієї категорії.
+    // Запит лише читає історію, подій і доставок не створює.
+    const period = await env.DB.prepare(`
+      SELECT p.started_at,
+        (SELECT prev.started_at FROM power_periods prev WHERE prev.event_id < p.event_id
+         ORDER BY prev.event_id DESC LIMIT 1) AS previous_start
+      FROM power_periods p WHERE p.kind=? AND p.event_id>0
+      ORDER BY p.event_id DESC LIMIT 1
+    `).bind(kind).first();
+    const notification = await buildNotification({ ...seed, ...period, kind });
+    return telegramReply(env, message, notification);
+  }
+
+  const state = await env.DB.prepare(`
+    SELECT m.last_seen, p.kind, p.started_at
+    FROM monitor m LEFT JOIN power_periods p
+      ON p.event_id=(SELECT MAX(event_id) FROM power_periods)
+    WHERE m.id=1
+  `).first();
+  if (!state) throw new Error("База монітора не ініціалізована");
+  let text = "Плата ще не надсилала сигналу.";
+  let animationPath = null;
+  if (state.last_seen != null) {
+    const now = Math.floor(Date.now() / 1000);
+    const online = now - state.last_seen < OFFLINE_AFTER_SECONDS;
+    const when = new Intl.DateTimeFormat("uk-UA", {
+      timeZone: "Europe/Kyiv", dateStyle: "short", timeStyle: "medium",
+    }).format(new Date(state.last_seen * 1000));
+    if (online) {
+      text = state.kind === "up"
+        ? "💡 Світло є вже " + formatDuration(now - state.started_at) + "."
+        : "💡 Світло є. Початок цього періоду невідомий.";
+    } else {
+      // До запису Cron використовуємо ту саму оцінку першого пропущеного сигналу.
+      const since = state.kind === "down" ? state.started_at : state.last_seen + HEARTBEAT_SECONDS;
+      text = "🌚 Орієнтовно без світла вже " + formatDuration(now - since) + "."
+        + "\nПлата не на зв’язку. Можлива також втрата інтернету.";
+    }
+    if (!chatList(env, "TELEGRAM_SIMPLE_CHAT_IDS").includes(String(message.chat.id))) {
+      const kind = online ? "up" : "down";
+      const start = state.kind === kind ? state.started_at : state.last_seen + HEARTBEAT_SECONDS;
+      const notification = await buildNotification({
+        id: `${message.chat.id}:${message.message_id ?? "status"}`,
+        created_at: message.date ?? start, kind,
+      });
+      animationPath = notification.animationPath;
+      text = notification.text + "\n" + text;
+    }
+    text += "\nОстанній сигнал: " + when + " (Київ).";
+  }
+  return telegramReply(env, message, { text, animationPath });
+}
+
+async function telegramReply(env, message, { text, animationPath }) {
+  const reply = { method: "sendMessage", chat_id: message.chat.id, text };
+  if (["group", "supergroup"].includes(message.chat.type) && message.is_topic_message && message.message_thread_id) {
+    reply.message_thread_id = message.message_thread_id;
+  }
+  // Telegram виконає метод із відповіді webhook. Окремого запиту sendAnimation
+  // тут немає: адресат і тема беруться лише з перевіреної вхідної команди.
+  if (animationPath && env.ASSETS) {
+    const payload = await telegramPayload(env, message.chat.id, { text, animationPath });
+    if (payload.method === "sendAnimation") {
+      const form = payload.options.body;
+      form.set("method", "sendAnimation");
+      if (reply.message_thread_id) form.set("message_thread_id", String(reply.message_thread_id));
+      return new Response(form);
+    }
+  }
+  return Response.json(reply);
+}
+
 export default {
   async fetch(request, env, ctx) {
     try {
       const path = new URL(request.url).pathname;
+      if (path === "/telegram") return await telegramStatus(request, env);
       if (path === "/" && request.method === "GET") {
         // Це перевірка роботи HTTP, а не підтвердження налаштованого Cron.
         return json({ service: "light-monitor", ok: true });

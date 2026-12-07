@@ -27,6 +27,7 @@ Worker → **Settings → Runtime variables and secrets → Add variable** (в �
 | Key | Тип | Value |
 | --- | --- | --- |
 | `TELEGRAM_BOT_TOKEN` | Secret | Токен від BotFather |
+| `TELEGRAM_SIMPLE_CHAT_IDS` | Text / Variable (необов’язково) | ID чатів для коротких повідомлень, наприклад `["-1009876543210"]`; типово `[]` |
 | `TELEGRAM_CHAT_IDS` | Text / Variable | `["-1001234567890"]` або список ваших ID |
 | `DEVICE_SECRET` | Secret | Ключ, який створила утиліта |
 
