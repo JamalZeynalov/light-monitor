@@ -9,19 +9,16 @@
 // X-Device-Id: basement, тіло {"uptime": секунди від запуску}.
 // Час визначає сервер, а не годинник ESP32.
 // До першого heartbeat моніторинг не активний. Перша активація тиха.
-// Групові сповіщення — лише про міське світло за основною платою. Підвал тільки
-// скасовує хибне «світло зникло», коли доводить безперервне живлення.
+// Світло від міста є, якщо на зв'язку будь-яка з плат. Підвал не враховуємо,
+// поки власник тримає ввімкненою ручну позначку генератора (/generator_on).
 
 const OFFLINE_AFTER_SECONDS = 120; // Тривога після 2 хвилин без сигналу.
 const HEARTBEAT_SECONDS = 60; // Очікуваний інтервал сигналів ESP32.
 const SEND_TIMEOUT_MS = 8000;
 const MAX_DELIVERIES_PER_RUN = 8; // Решта отримувачів — у наступному циклі.
 const BASEMENT_ID = "basement";
-// Сигнал підвалу, надісланий щонайменше через 75 с після останнього сигналу
-// основної плати, покриває її пропущений сигнал разом із мережевими затримками.
-const PROOF_AFTER_SECONDS = 75;
-// Довше свіжого сигналу підвалу не чекаємо: діємо як з однією платою.
-const PROOF_WAIT_SECONDS = 240;
+// Похибка обчисленого часу запуску підвалу через мережеві затримки.
+const BOOT_TOLERANCE_SECONDS = 30;
 
 // Ті самі таблиці, що й у кінці schema.sql. Worker додає їх до наявної бази
 // сам, без скидання даних, тож розгортання не залежить від ручної міграції.
@@ -117,19 +114,36 @@ async function heartbeat(env, now) {
       SELECT 0,'up',? FROM monitor WHERE id=1 AND status='unknown'`).bind(now),
     env.DB.prepare(`UPDATE monitor SET status='up',
       last_seen=MAX(COALESCE(last_seen, 0), ?) WHERE id=1`).bind(now),
-    // Основна плата знову на зв'язку: доказ від підвалу більше не потрібний.
-    env.DB.prepare("UPDATE site SET proof_at=NULL WHERE id=1"),
   ]);
 }
 
-// Підвал лише оновлює власний рядок: подій і повідомлень не створює.
+// Без позначки генератора сигнал підвалу означає світло від міста й завершує
+// відключення так само, як сигнал основної плати. site.proof_at — останній
+// такий сигнал. Якщо підвал перезапустився після початку відключення, світло
+// повернулося в момент запуску, а не першого сигналу (Wi-Fi міг підключатися).
 async function basementHeartbeat(env, request, now) {
   if (Number(request.headers.get("Content-Length") || 0) > 256) return false;
   const uptime = (await request.json().catch(() => null))?.uptime;
   if (!Number.isSafeInteger(uptime) || uptime < 0 || uptime > 10 * 365 * 86400) return false;
-  await env.DB.prepare(`INSERT INTO devices(id,last_seen,boot_at) VALUES (?,?,?)
-    ON CONFLICT(id) DO UPDATE SET last_seen=excluded.last_seen, boot_at=excluded.boot_at
-    WHERE excluded.last_seen>=devices.last_seen`).bind(BASEMENT_ID, now, now - uptime).run();
+  const boot = now - uptime;
+  const restored = `FROM monitor m JOIN site s ON s.id=1
+    WHERE m.id=1 AND m.status='down' AND s.generator=0`;
+  await env.DB.batch([
+    env.DB.prepare(`INSERT INTO devices(id,last_seen,boot_at) VALUES (?,?,?)
+      ON CONFLICT(id) DO UPDATE SET last_seen=excluded.last_seen, boot_at=excluded.boot_at
+      WHERE excluded.last_seen>=devices.last_seen`).bind(BASEMENT_ID, now, boot),
+    env.DB.prepare(`INSERT INTO events(kind, created_at) SELECT 'up', ? ${restored}`).bind(now),
+    // Час до вимкнення генератора не рахуємо як світло від міста.
+    env.DB.prepare(`INSERT INTO power_periods(event_id,kind,started_at)
+      SELECT (SELECT MAX(id) FROM events),'up',
+        CASE WHEN ? > (SELECT started_at FROM power_periods ORDER BY event_id DESC LIMIT 1)
+          THEN MIN(?, MAX(?, COALESCE(s.generator_at, 0))) ELSE ? END
+      ${restored}`).bind(boot, now, boot, now),
+    env.DB.prepare(`UPDATE monitor SET status='up' WHERE id=1 AND status='down'
+      AND EXISTS (SELECT 1 FROM site WHERE id=1 AND generator=0)`),
+    env.DB.prepare(`UPDATE site SET proof_at=MAX(COALESCE(proof_at, 0), ?)
+      WHERE id=1 AND generator=0`).bind(now),
+  ]);
   return true;
 }
 
@@ -144,51 +158,55 @@ async function readSources(env) {
   return row;
 }
 
-// Узгодження двох плат. Основна живиться лише від міста, підвал — від міста
-// або генератора. Якщо основна замовкла, а підвал після цього надіслав сигнал
-// і не перезапускався, живлення не пропадало: це збій зв'язку основної плати.
-// proof: null — основна на зв'язку або ще не активна; proven — світло є;
-// pending — чекаємо свіжий сигнал підвалу; none — діємо як з однією платою.
+// Світло від міста показує будь-яка плата; з позначкою генератора — лише основна.
 export function assess(v, now) {
-  const mainOnline = v.last_seen != null && now - v.last_seen < OFFLINE_AFTER_SECONDS;
-  const basementOnline = v.b_seen != null && now - v.b_seen < OFFLINE_AFTER_SECONDS;
-  let proof = null;
-  if (v.last_seen != null && !mainOnline) {
-    if (v.generator || !basementOnline || v.b_boot > v.last_seen) proof = "none";
-    else if (v.b_seen >= v.last_seen + PROOF_AFTER_SECONDS) proof = "proven";
-    else proof = now < v.last_seen + PROOF_WAIT_SECONDS ? "pending" : "none";
-  }
-  return { mainOnline, basementOnline, basement: v.b_seen != null, proof };
+  const online = seen => seen != null && now - seen < OFFLINE_AFTER_SECONDS;
+  const mainOnline = online(v.last_seen);
+  return { mainOnline, basementOnline: online(v.b_seen), basement: v.b_seen != null,
+    cityUp: mainOnline || (v.status === "up" && !v.generator && online(v.proof_at)) };
 }
 
 // Два одночасні Cron також не створять повторне повідомлення down.
 async function checkOffline(env, now) {
   const cutoff = now - OFFLINE_AFTER_SECONDS;
-  const sources = await readSources(env);
-  const { proof } = assess(sources, now);
-  if (sources.status === "up" && (proof === "proven" || proof === "pending")) {
-    const statements = [env.DB.prepare("UPDATE monitor SET last_cron=? WHERE id=1").bind(now)];
-    // Умова на monitor не дасть записати доказ, якщо основна плата вже повернулася.
-    if (proof === "proven") statements.push(env.DB.prepare(`UPDATE site
-      SET proof_at=MAX(COALESCE(proof_at, 0), ?) WHERE id=1 AND EXISTS (
-        SELECT 1 FROM monitor WHERE id=1 AND status='up' AND last_seen<=?)`).bind(sources.b_seen, cutoff));
-    await env.DB.batch(statements);
-    return;
-  }
+  // Останній сигнал, що підтверджував світло від міста, з будь-якої плати.
+  const seen = "MAX(last_seen, COALESCE((SELECT proof_at FROM site WHERE id=1), 0))";
   await env.DB.batch([
     env.DB.prepare(`INSERT INTO events(kind, created_at)
       SELECT 'down', ? FROM monitor
-      WHERE id=1 AND status='up' AND last_seen<=?`).bind(now, cutoff),
-    // Початок відключення оцінюємо за першим пропущеним сигналом. Якщо підвал
-    // доводив наявність світла, відлік іде від його останнього доказу.
+      WHERE id=1 AND status='up' AND ${seen}<=?`).bind(now, cutoff),
+    // Початок відключення оцінюємо за першим пропущеним сигналом.
     env.DB.prepare(`INSERT INTO power_periods(event_id,kind,started_at)
-      SELECT (SELECT MAX(id) FROM events),'down',
-        MIN(?, MAX(last_seen, COALESCE((SELECT proof_at FROM site WHERE id=1), 0)) + ?)
-      FROM monitor WHERE id=1 AND status='up' AND last_seen<=?`).bind(now, HEARTBEAT_SECONDS, cutoff),
+      SELECT (SELECT MAX(id) FROM events),'down', MIN(?, ${seen} + ?)
+      FROM monitor WHERE id=1 AND status='up' AND ${seen}<=?`).bind(now, HEARTBEAT_SECONDS, cutoff),
     env.DB.prepare(`UPDATE monitor SET status='down'
-      WHERE id=1 AND status='up' AND last_seen<=?`).bind(cutoff),
+      WHERE id=1 AND status='up' AND ${seen}<=?`).bind(cutoff),
     env.DB.prepare("UPDATE monitor SET last_cron=? WHERE id=1").bind(now),
   ]);
+}
+
+// Генератор запустили, а позначку поставили із запізненням: «світло повернулося»
+// за підвалом було хибним. Тихо повертаємо стан «світла немає» і прибираємо лише
+// хибний період, щоб тривалість відключення рахувалася від справжнього початку.
+// Події та доставки залишаються. Якщо за цей період озивалася основна плата або
+// підвал уже замовк чи перезапустився, світло було справжнім: діє звичайний Cron.
+async function retractBasementPower(env, now) {
+  const period = await env.DB.prepare(`SELECT p.event_id
+    FROM power_periods p JOIN monitor m ON m.id=1 JOIN site s ON s.id=1
+      JOIN devices d ON d.id=?
+    WHERE p.event_id=(SELECT MAX(event_id) FROM power_periods) AND p.event_id>0
+      AND p.kind='up' AND m.status='up' AND s.generator=0 AND m.last_seen<p.started_at
+      AND d.boot_at<=p.started_at+? AND d.last_seen>?`)
+    .bind(BASEMENT_ID, BOOT_TOLERANCE_SECONDS, now - HEARTBEAT_SECONDS - BOOT_TOLERANCE_SECONDS).first();
+  if (!period) return false;
+  // Умови повторюємо: основна плата могла озватися після читання.
+  await env.DB.batch([
+    env.DB.prepare(`UPDATE monitor SET status='down' WHERE id=1 AND status='up' AND last_seen<
+      (SELECT started_at FROM power_periods WHERE event_id=?)`).bind(period.event_id),
+    env.DB.prepare(`DELETE FROM power_periods WHERE event_id=? AND EXISTS (
+      SELECT 1 FROM monitor WHERE id=1 AND status='down')`).bind(period.event_id),
+  ]);
+  return true;
 }
 
 // Постійні підписи; випадково змінюється лише GIF.
@@ -422,15 +440,20 @@ async function telegramStatus(request, env) {
     // Лише ручна позначка: повідомлень у групи не створює. Повтор команди
     // зберігає час першого перемикання.
     const on = name === "generator_on" ? 1 : 0;
+    const now = Math.floor(Date.now() / 1000);
+    const retracted = on ? await retractBasementPower(env, now) : false;
     const row = await env.DB.prepare(`UPDATE site SET generator=?,
       generator_at=CASE WHEN generator=? THEN generator_at ELSE ? END
-      WHERE id=1 RETURNING generator_at`).bind(on, on, Math.floor(Date.now() / 1000)).first();
+      WHERE id=1 RETURNING generator_at`).bind(on, on, now).first();
     const since = row?.generator_at == null ? "" : " з " + kyivTime(row.generator_at);
     const text = on
       ? "⛽ Генератор позначено як увімкнений" + since + ".\nПідвальну плату не враховуємо, "
-        + "сповіщення лише за основною платою. Вимкнути: /generator_off"
-      : "⛽ Генератор позначено як вимкнений" + since + ".\nПідвальна плата знову допомагає "
-        + "відрізнити збій Wi-Fi основної плати від відключення.";
+        + "світло від міста визначаємо лише за основною платою."
+        + (retracted ? "\nСтатус знову «світла немає». Останнє «світло повернулося» в групах "
+          + "видаліть вручну." : "")
+        + "\nПісля зупинки генератора: /generator_off"
+      : "⛽ Генератор позначено як вимкнений" + since + ".\nСигнал підвальної плати знову означає "
+        + "світло від міста.";
     return telegramReply(env, message, { text, animationPath: null });
   }
 
@@ -464,7 +487,7 @@ async function telegramStatus(request, env) {
   if (state.last_seen != null) {
     const now = Math.floor(Date.now() / 1000);
     const view = assess(state, now);
-    const cityUp = view.mainOnline || view.proof === "proven";
+    const { cityUp } = view;
     const twoSources = view.basement || Boolean(state.generator);
     if (cityUp) {
       text = state.kind === "up"
@@ -520,12 +543,8 @@ function sourceLines(state, view, now) {
     lines.push("⚠️ Підвал не на зв’язку: перевірте плату, автомат або інтернет у підвалі.");
   } else if (!view.mainOnline && view.basementOnline) {
     lines.push(state.generator ? "Підвал живиться від генератора."
-      : view.proof === "proven" ? "⚠️ Розбіжність: основна плата мовчить, а підвал живився без "
-        + "перерви. Найімовірніше, це збій Wi-Fi основної плати, а світло є."
-      : view.proof === "pending" ? "⏳ Основна плата мовчить, підвал поки має живлення. "
-        + "Уточнюємо за наступним сигналом підвалу."
-      : "⚠️ Розбіжність: основна плата мовчить, а підвал має живлення після перерви. "
-        + "Можливо, працює генератор (/generator_on) або світло щойно повернулося.");
+      : "⚠️ Основна плата не на зв’язку, світло визначаємо за підвалом. "
+        + "Якщо працює генератор, надішліть /generator_on.");
   }
   return lines;
 }
@@ -573,6 +592,7 @@ export default {
       const now = Math.floor(Date.now() / 1000);
       if (device === BASEMENT_ID) {
         if (!await basementHeartbeat(env, request, now)) return json({ error: "Bad request" }, 400);
+        ctx.waitUntil(flushOutbox(env).catch(error => reportFailure(env, error)));
         return json({ ok: true, action: "heartbeat", device, server_time: now });
       }
       if (path === "/status") {
@@ -590,7 +610,7 @@ export default {
           offline_after_seconds: OFFLINE_AFTER_SECONDS,
           basement_last_seen: sources.b_seen, basement_boot_at: sources.b_boot,
           generator: Boolean(sources.generator), generator_at: sources.generator_at,
-          proof: view.proof });
+          city_up: view.cityUp });
       }
       if (path === "/heartbeat") {
         await heartbeat(env, now);

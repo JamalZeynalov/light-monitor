@@ -49,7 +49,8 @@ CREATE TABLE IF NOT EXISTS devices (
   boot_at INTEGER NOT NULL
 );
 
--- Ручний прапорець генератора та останній доказ міського живлення від підвалу.
+-- Ручна позначка генератора (типово вимкнена) та останній сигнал підвалу без неї,
+-- тобто останнє підтвердження світла від міста за підвальною платою.
 CREATE TABLE IF NOT EXISTS site (
   id INTEGER PRIMARY KEY CHECK (id = 1),
   generator INTEGER NOT NULL DEFAULT 0 CHECK (generator IN (0,1)),
